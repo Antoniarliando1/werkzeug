@@ -3,6 +3,8 @@
 Version 3.2.0
 -------------
 
+-   ``dump_cookie`` validates ``domain`` and string ``expires``
+    values instead of emitting them verbatim. :issue:`3371`
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

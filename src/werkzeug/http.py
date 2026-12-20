@@ -1382,6 +1382,12 @@ def parse_cookie(value: str | None, **kwargs: t.Any) -> ds.ImmutableMultiDict[st
     return cls(out)
 
 
+# Labels of letters, digits, hyphens, and underscores, separated by
+# dots, with an optional trailing dot. This rejects ``;`` and other
+# characters that would inject additional cookie attributes.
+_cookie_domain_re = re.compile(
+    r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*\.?\Z", re.ASCII
+)
 _cookie_no_quote_re = re.compile(r"[\w!#$%&'()*+\-./:<=>?@\[\]^`{|}~]*", re.A)
 _cookie_slash_re = re.compile(rb"[\x00-\x19\",;\\\x7f-\xff]", re.A)
 _cookie_slash_map = {b'"': b'\\"', b"\\": b"\\\\"}
@@ -1419,8 +1425,9 @@ def dump_cookie(
         ``int`` number of seconds or a ``timedelta``. ``None`` means that it
         will last until the browser is closed.
     :param expires: The client will discard the cookie after this date.
-        ``max_age`` takes precedence if both are set. A ``datetime`` or ``int``
-        timestamp. ``None`` means that it will last until the browser is closed.
+        ``max_age`` takes precedence if both are set. A ``datetime``, ``int``
+        timestamp, or a date string, which is validated and normalized.
+        ``None`` means that it will last until the browser is closed.
     :param path: The client will store and send the cookie only for URLs under
         this path.
     :param domain: The client will store and send the cookie only for this
@@ -1470,11 +1477,23 @@ def dump_cookie(
     if domain:
         domain = domain.partition(":")[0].lstrip(".").encode("idna").decode("ascii")
 
+        if _cookie_domain_re.fullmatch(domain) is None:
+            raise ValueError(f"Invalid cookie domain: {domain!r}")
+
     if isinstance(max_age, dt.timedelta):
         max_age = int(max_age.total_seconds())
 
     if expires is not None:
-        if not isinstance(expires, str):
+        if isinstance(expires, str):
+            # Validate and normalize, so a string cannot inject
+            # additional cookie attributes with ``;``.
+            parsed_expires = parse_date(expires)
+
+            if parsed_expires is None:
+                raise ValueError(f"Invalid cookie expires: {expires!r}")
+
+            expires = http_date(parsed_expires)
+        else:
             expires = http_date(expires)
     elif max_age is not None and sync_expires:
         expires = http_date(dt.datetime.now(tz=dt.UTC).timestamp() + max_age)

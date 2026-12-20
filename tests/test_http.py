@@ -497,6 +497,26 @@ class TestHTTPUtility:
         with pytest.raises(ValueError):
             http.dump_cookie("foo", "bar", samesite="invalid")
 
+    @pytest.mark.parametrize(
+        "domain", ["example.com; HttpOnly", "exam ple.com", "example.com/evil"]
+    )
+    def test_cookie_domain_invalid(self, domain):
+        with pytest.raises(ValueError):
+            http.dump_cookie("foo", "bar", domain=domain)
+
+    def test_cookie_expires_string_is_normalized(self):
+        value = http.dump_cookie(
+            "foo",
+            "bar",
+            expires="Wed, 21 Oct 2099 07:28:00 GMT; Domain=evil.com",
+            path=None,
+        )
+        assert value == "foo=bar; Expires=Wed, 21 Oct 2099 07:28:00 GMT"
+
+    def test_cookie_expires_string_invalid(self):
+        with pytest.raises(ValueError):
+            http.dump_cookie("foo", "bar", expires="not a date; Domain=evil.com")
+
     def test_cookie_partitioned(self):
         value = http.dump_cookie("foo", "bar", partitioned=True, secure=True)
         assert value == "foo=bar; Secure; Path=/; Partitioned"
