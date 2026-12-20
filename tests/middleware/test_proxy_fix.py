@@ -194,3 +194,35 @@ def test_proxy_fix(monkeypatch, kwargs, base, url_root):
         response = Client(app).open(Request(environ))
 
     assert response.location == f"{url_root}parrot"
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "headers"),
+    [
+        ({}, {"HTTP_X_FORWARDED_FOR": "not-an-ip"}),
+        ({}, {"HTTP_X_FORWARDED_PROTO": "https://evil.example#"}),
+        ({"x_host": 1}, {"HTTP_X_FORWARDED_HOST": "good.example@evil.example"}),
+        ({"x_port": 1}, {"HTTP_X_FORWARDED_PORT": "80@evil.example"}),
+        ({"x_prefix": 1}, {"HTTP_X_FORWARDED_PREFIX": "//evil.example"}),
+        ({"x_prefix": 1}, {"HTTP_X_FORWARDED_PREFIX": ".evil.example"}),
+        ({"x_prefix": 1}, {"HTTP_X_FORWARDED_PREFIX": "/app?x=1"}),
+    ],
+)
+def test_proxy_fix_invalid_values_ignored(kwargs, headers):
+    seen = {}
+
+    @Request.application
+    def app(request):
+        seen["remote_addr"] = request.remote_addr
+        seen["url_root"] = request.url_root
+        return Response("ok")
+
+    environ = create_environ(
+        environ_overrides={
+            "REMOTE_ADDR": "192.168.0.1",
+            "HTTP_HOST": "good.example",
+            **headers,
+        }
+    )
+    Client(ProxyFix(app, **kwargs)).open(Request(environ))
+    assert seen == {"remote_addr": "192.168.0.1", "url_root": "http://good.example/"}

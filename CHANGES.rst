@@ -3,6 +3,8 @@
 Version 3.2.0
 -------------
 
+-   ``ProxyFix`` ignores ``X-Forwarded-`` values with invalid syntax,
+    as documented, instead of trusting them verbatim. :issue:`3368`
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

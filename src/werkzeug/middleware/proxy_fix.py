@@ -30,10 +30,12 @@ but trusted value from the closest proxy.
 
 from __future__ import annotations
 
+import ipaddress
 import typing as t
 import wsgiref.types as wt
 
 from ..http import parse_list_header
+from ..sansio.utils import host_is_trusted
 
 
 class ProxyFix:
@@ -69,7 +71,8 @@ class ProxyFix:
         app = ProxyFix(app, x_for=1, x_host=1)
 
     .. versionchanged:: 3.2
-        ``SERVER_NAME`` and ``SERVER_PORT`` are not modified.
+        Values with invalid syntax are ignored. ``SERVER_NAME`` and
+        ``SERVER_PORT`` are not modified.
 
     .. versionchanged:: 1.0
         The ``num_proxies`` argument and attribute; the ``get_remote_addr`` method; and
@@ -125,6 +128,66 @@ class ProxyFix:
             return values[-trusted]
         return None
 
+    @staticmethod
+    def _valid_for(value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        try:
+            ipaddress.ip_address(value)
+        except ValueError:
+            return None
+
+        return value
+
+    @staticmethod
+    def _valid_proto(value: str | None) -> str | None:
+        if value is None:
+            return None
+
+        value = value.lower()
+
+        if value not in {"http", "https", "ws", "wss"}:
+            return None
+
+        return value
+
+    @staticmethod
+    def _valid_host(value: str | None) -> str | None:
+        if value is None or not host_is_trusted(value):
+            return None
+
+        return value
+
+    @staticmethod
+    def _valid_port(value: str | None) -> str | None:
+        if (
+            value is None
+            or not value.isascii()
+            or not value.isdigit()
+            or (len(value) > 1 and value.startswith("0"))
+            or not 1 <= int(value) <= 65535
+        ):
+            return None
+
+        return value
+
+    @staticmethod
+    def _valid_prefix(value: str | None) -> str | None:
+        # The prefix is a path. It must not be able to change the authority
+        # of a built URL, so it must start with a single slash and must not
+        # contain a backslash, query, fragment, whitespace, or controls.
+        if (
+            value is None
+            or not value.startswith("/")
+            or value.startswith(("//", "/\\"))
+            or any(c in value for c in "\\?#")
+            or any(ord(c) <= 0x20 or ord(c) == 0x7F for c in value)
+        ):
+            return None
+
+        return value
+
     def __call__(
         self, environ: wt.WSGIEnvironment, start_response: wt.StartResponse
     ) -> t.Iterable[bytes]:
@@ -144,23 +207,23 @@ class ProxyFix:
             }
         )
 
-        if x_for := self._get_real_value(
-            self.x_for, environ_get("HTTP_X_FORWARDED_FOR")
+        if x_for := self._valid_for(
+            self._get_real_value(self.x_for, environ_get("HTTP_X_FORWARDED_FOR"))
         ):
             environ["REMOTE_ADDR"] = x_for
 
-        if x_proto := self._get_real_value(
-            self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO")
+        if x_proto := self._valid_proto(
+            self._get_real_value(self.x_proto, environ_get("HTTP_X_FORWARDED_PROTO"))
         ):
             environ["wsgi.url_scheme"] = x_proto
 
-        if x_host := self._get_real_value(
-            self.x_host, environ_get("HTTP_X_FORWARDED_HOST")
+        if x_host := self._valid_host(
+            self._get_real_value(self.x_host, environ_get("HTTP_X_FORWARDED_HOST"))
         ):
             environ["HTTP_HOST"] = x_host
 
-        if x_port := self._get_real_value(
-            self.x_port, environ_get("HTTP_X_FORWARDED_PORT")
+        if x_port := self._valid_port(
+            self._get_real_value(self.x_port, environ_get("HTTP_X_FORWARDED_PORT"))
         ):
             if host := environ_get("HTTP_HOST"):
                 # "]" to check for IPv6 address without port
@@ -169,8 +232,8 @@ class ProxyFix:
 
                 environ["HTTP_HOST"] = f"{host}:{x_port}"
 
-        if x_prefix := self._get_real_value(
-            self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX")
+        if x_prefix := self._valid_prefix(
+            self._get_real_value(self.x_prefix, environ_get("HTTP_X_FORWARDED_PREFIX"))
         ):
             environ["SCRIPT_NAME"] = x_prefix
 
