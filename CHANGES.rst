@@ -3,6 +3,8 @@
 Version 3.2.0
 -------------
 
+-   ``safe_join`` rejects Windows trailing dot and space aliases and
+    NUL bytes. :issue:`3370`
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

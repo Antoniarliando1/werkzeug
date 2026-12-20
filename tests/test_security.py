@@ -80,3 +80,45 @@ def test_safe_join_windows_special(monkeypatch: pytest.MonkeyPatch, name: str) -
 def test_safe_join_not_windows_special(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("os.name", "posix")
     assert safe_join("a", "CON") == "a/CON"
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "secret.txt.",
+        "secret.txt ",
+        "secret.txt. . .",
+        "file..",
+        "dir./secret.txt",
+        ".. ",
+        ".. .",
+        "secret.txt.:stream",
+        "secret.txt :stream",
+    ],
+)
+def test_safe_join_windows_trailing_dot_space(
+    monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr("os.name", "nt")
+    assert safe_join("a", name) is None
+
+
+@pytest.mark.parametrize(
+    ("name", "expect"),
+    [
+        ("secret.txt", "a/secret.txt"),
+        ("secret.txt:stream", "a/secret.txt:stream"),
+        ("dir../secret.txt", "a/dir../secret.txt"),
+        ("dir /secret.txt", "a/dir /secret.txt"),
+        ("COM0.txt", "a/COM0.txt"),
+    ],
+)
+def test_safe_join_windows_trailing_dot_space_allowed(
+    monkeypatch: pytest.MonkeyPatch, name: str, expect: str
+) -> None:
+    monkeypatch.setattr("os.name", "nt")
+    assert safe_join("a", name) == expect
+
+
+def test_safe_join_nul() -> None:
+    assert safe_join("a", "foo\x00bar") is None

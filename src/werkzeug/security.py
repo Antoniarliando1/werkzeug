@@ -167,6 +167,12 @@ def safe_join(directory: str, *untrusted: str) -> str | None:
         base directory.
     :return: A safe path, otherwise ``None``.
 
+    .. versionchanged:: 3.2
+        Paths containing a NUL byte are not allowed. On Windows, a segment
+        ending in a dot or space that Windows would strip, including before
+        an ADS marker, is not allowed, as it would open a different name
+        than the one checked.
+
     .. versionchanged:: 3.1.9
         Special device names with empty ADS stream markers are not allowed on
         Windows.
@@ -193,9 +199,11 @@ def safe_join(directory: str, *untrusted: str) -> str | None:
             continue
 
         part = posixpath.normpath(part)
+        segments = part.split("/")
 
         if (
-            os.path.isabs(part)
+            "\x00" in part
+            or os.path.isabs(part)
             # ntpath.isabs doesn't catch this
             or part.startswith("/")
             or part == ".."
@@ -206,7 +214,31 @@ def safe_join(directory: str, *untrusted: str) -> str | None:
                 and any(
                     p.partition(":")[0].partition(".")[0].strip().upper()
                     in _windows_device_files
-                    for p in part.split("/")
+                    # Windows strips trailing dots and spaces from the
+                    # final segment, a single trailing dot from
+                    # intermediate segments, and trailing dots and spaces
+                    # before an ADS marker, so such a segment would open
+                    # a different name than the one checked here.
+                    # Intermediate "dir.." and "dir " are literal names
+                    # on Windows and remain allowed.
+                    or (
+                        p not in {".", ".."}
+                        and (
+                            ":" in p
+                            and p.partition(":")[0].endswith((".", " "))
+                            and p.partition(":")[0] not in {".", ".."}
+                            or (
+                                i == len(segments) - 1
+                                and p.endswith((".", " "))
+                            )
+                            or (
+                                i < len(segments) - 1
+                                and p.endswith(".")
+                                and not p.endswith("..")
+                            )
+                        )
+                    )
+                    for i, p in enumerate(segments)
                 )
             )
         ):
