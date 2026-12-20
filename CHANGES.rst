@@ -3,6 +3,8 @@
 Version 3.2.0
 -------------
 
+-   Multipart parsing no longer depends on how the body is chunked.
+    :issue:`3369`
 -   Drop support for Python 3.9 and 3.10. :pr:`3098`
 -   Remove previous deprecated code: :pr:`3099`
 

@@ -86,7 +86,7 @@ def test_decoder_data_start_with_different_newline_positions(
     while not isinstance(events[-1], Data):
         events.append(decoder.next_event())
 
-    expected = data_start if data_end == b"" else data_start + b"\r\nBCDE"
+    expected = data_start + b"\r\nBCDE"
 
     assert events == [
         Preamble(data=b""),
@@ -124,10 +124,14 @@ def test_chunked_boundaries() -> None:
     assert isinstance(decoder.next_event(), Data)
     assert isinstance(decoder.next_event(), NeedData)
     decoder.receive_data(b"--boundary--\r\n")
+    # A closing delimiter at the end of the buffer may be followed by
+    # more transport padding, so it is not consumed until more data
+    # or the end of the stream is seen.
+    assert isinstance(decoder.next_event(), NeedData)
+    decoder.receive_data(None)
     event = decoder.next_event()
     assert isinstance(event, Data)
     assert not event.more_data
-    decoder.receive_data(None)
     assert isinstance(decoder.next_event(), Epilogue)
 
 
@@ -180,3 +184,62 @@ Content-Type: text/plain; charset="UTF-8"
     for event in events:
         result += encoder.send_event(event)
     assert data == result
+
+
+@pytest.mark.parametrize("chunk_size", [1, 2, 3, 5, 7, 16, 64])
+def test_decoder_chunk_size_does_not_change_result(chunk_size: int) -> None:
+    # Transport padding after a boundary, and a closing boundary,
+    # split across chunks must not be treated as part data.
+    data = (
+        b"preamble\r\n--BOUND" + b" " * 20 + b"\r\n"
+        b'Content-Disposition: form-data; name="a"\r\n\r\n'
+        b"hello\r\n--BOUND" + b" " * 20 + b"\r\n"
+        b'Content-Disposition: form-data; name="f"; filename="x"\r\n\r\n'
+        b"\r\n--BOUND--" + b" " * 20 + b"\r\n"
+    )
+
+    def parse(chunks: list[bytes]) -> list[object]:
+        decoder = MultipartDecoder(b"BOUND")
+        events: list[object] = []
+
+        for chunk in chunks:
+            decoder.receive_data(chunk)
+
+            while True:
+                event = decoder.next_event()
+
+                if isinstance(event, NeedData):
+                    break
+
+                events.append(event)
+
+        decoder.receive_data(None)
+
+        while True:
+            event = decoder.next_event()
+            events.append(event)
+
+            if isinstance(event, Epilogue):
+                break
+
+        # Merge adjacent Data events, their granularity may vary.
+        merged: list[object] = []
+
+        for event in events:
+            if (
+                isinstance(event, Data)
+                and merged
+                and isinstance(merged[-1], Data)
+                and merged[-1].more_data
+            ):
+                prev = merged[-1]
+                merged[-1] = Data(prev.data + event.data, event.more_data)
+            else:
+                merged.append(event)
+
+        return merged
+
+    chunks = [
+        data[i : i + chunk_size] for i in range(0, len(data), chunk_size)
+    ]
+    assert parse(chunks) == parse([data])

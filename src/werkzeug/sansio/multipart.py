@@ -141,6 +141,21 @@ class MultipartDecoder:
         event: Event = NEED_DATA
         if self.state == State.PREAMBLE:
             match = self.preamble_re.search(self.buffer, self._search_position)
+
+            if (
+                match is not None
+                and not self.complete
+                and match.end() == len(self.buffer)
+                and (
+                    self.buffer.endswith(b"\r")
+                    or match.group(1).startswith(b"--")
+                )
+            ):
+                # The trailing \r may be half of a \r\n line break,
+                # and a closing delimiter may be followed by more
+                # transport padding.
+                match = None
+
             if match is not None:
                 if match.group(1).startswith(b"--"):
                     self.state = State.EPILOGUE
@@ -151,15 +166,30 @@ class MultipartDecoder:
                 event = Preamble(data=data)
                 self._search_position = 0
             else:
-                # Update the search start position to be equal to the
-                # current buffer length (already searched) minus a
-                # safe buffer for part of the search target.
-                self._search_position = max(
-                    0, len(self.buffer) - len(self.boundary) - SEARCH_EXTRA_LENGTH
+                # Resume searching at the earliest suffix that could
+                # still become a boundary delimiter once more data
+                # arrives. This includes a complete boundary followed
+                # by transport padding whose line break has not
+                # arrived yet, which may be longer than the boundary.
+                self._search_position = self._partial_delimiter_index(
+                    self.buffer, require_line_break=False
                 )
 
         elif self.state == State.PART:
             match = BLANK_LINE_RE.search(self.buffer, self._search_position)
+
+            if (
+                match is not None
+                and not self.complete
+                and match.end() == len(self.buffer)
+                and self.buffer.endswith(b"\r")
+            ):
+                # The next byte may extend the blank line, for
+                # example \r\r followed by \n, which changes which
+                # line break starts the part data.
+                self._search_position = match.start()
+                match = None
+
             if match is not None:
                 headers = self._parse_headers(self.buffer[: match.start()])
                 # The final header ends with a single CRLF, however a
@@ -193,7 +223,10 @@ class MultipartDecoder:
 
                 if self.max_parts is not None and self._parts_decoded > self.max_parts:
                     raise RequestEntityTooLarge()
-            else:
+            elif not (
+                self._search_position
+                and BLANK_LINE_RE.match(self.buffer, self._search_position)
+            ):
                 # Update the search start position to be equal to the
                 # current buffer length (already searched) minus a
                 # safe buffer for part of the search target.
@@ -202,8 +235,11 @@ class MultipartDecoder:
         elif self.state == State.DATA_START:
             data, del_index, more_data = self._parse_data(self.buffer, start=True)
             del self.buffer[:del_index]
-            event = Data(data=data, more_data=more_data)
-            if more_data:
+
+            if del_index or not more_data:
+                event = Data(data=data, more_data=more_data)
+
+            if more_data and del_index:
                 self.state = State.DATA
 
         elif self.state == State.DATA:
@@ -240,6 +276,28 @@ class MultipartDecoder:
     ) -> tuple[bytes, int, bool]:
         # Body parts must start with CRLF (or CR or LF)
         if start:
+            boundary_match = self.boundary_re.search(data)
+
+            if (
+                not self.complete
+                and (
+                    boundary_match is None
+                    or (
+                        boundary_match.end() == len(data)
+                        and (
+                            data.endswith(b"\r")
+                            or boundary_match.group(1).startswith(b"--")
+                        )
+                    )
+                )
+                and self._partial_delimiter_index(data) == 0
+            ):
+                # The whole buffer could still become a delimiter,
+                # for example an empty part whose closing boundary
+                # has only partially arrived. The initial line break
+                # is part of that delimiter, so don't consume it yet.
+                return b"", 0, True
+
             match = LINE_BREAK_RE.match(data)
             data_start = t.cast(t.Match[bytes], match).end()
         else:
@@ -249,11 +307,23 @@ class MultipartDecoder:
             # No complete boundary in the buffer, but there may be
             # a partial boundary at the end.
             data_end = del_index = (
-                self._last_partial_boundary_index(data[data_start:]) + data_start
+                self._partial_delimiter_index(data[data_start:]) + data_start
             )
             more_data = True
         else:
             match = self.boundary_re.search(data)
+
+            if (
+                match is not None
+                and not self.complete
+                and match.end() == len(data)
+                and (data.endswith(b"\r") or match.group(1).startswith(b"--"))
+            ):
+                # The trailing \r may be half of a \r\n line break,
+                # and a closing delimiter may be followed by more
+                # transport padding.
+                match = None
+
             if match is not None:
                 if match.group(1).startswith(b"--"):
                     self.state = State.EPILOGUE
@@ -263,33 +333,97 @@ class MultipartDecoder:
                 del_index = match.end()
             else:
                 data_end = del_index = (
-                    self._last_partial_boundary_index(data[data_start:]) + data_start
+                    self._partial_delimiter_index(data[data_start:]) + data_start
                 )
             more_data = match is None
         return bytes(data[data_start:data_end]), del_index, more_data
 
-    def _last_partial_boundary_index(self, data: bytes | bytearray) -> int:
-        # Find the last index following which a partial boundary
-        # could be present in the data. This will be the earliest
-        # position of a LF or a CR, unless that position is more
-        # than a complete boundary from the end in which case there
-        # is no partial boundary.
-        complete_boundary_index = len(data) - len(b"\r\n--" + self.boundary)
-        try:
-            last_nl = data.rindex(b"\n")
-        except ValueError:
-            last_nl = len(data)
-        else:
-            if last_nl < complete_boundary_index:
-                last_nl = len(data)
-        try:
-            last_cr = data.rindex(b"\r")
-        except ValueError:
-            last_cr = len(data)
-        else:
-            if last_cr < complete_boundary_index:
-                last_cr = len(data)
-        return min(last_nl, last_cr)
+    def _partial_delimiter_index(
+        self, data: bytes | bytearray, *, require_line_break: bool = True
+    ) -> int:
+        """Return the earliest index from which the remaining data could
+        still become a boundary delimiter once more data arrives.
+
+        Data before this index is safe to emit. A partial delimiter may
+        be a split line break, a split ``--boundary`` marker, or a
+        complete marker followed by transport padding or a split
+        closing ``--`` whose line break has not arrived yet. The
+        padding may be arbitrarily long, so this cannot be based only
+        on a fixed-size tail window.
+        """
+        marker = b"--" + self.boundary
+        candidates: set[int] = set()
+
+        # A split line break or marker must start within a bounded
+        # tail of the data.
+        tail_start = max(0, len(data) - len(marker) - SEARCH_EXTRA_LENGTH)
+        candidates.update(range(tail_start, len(data)))
+
+        # A complete marker followed by padding may start much
+        # earlier. Only the last occurrence can still be completed by
+        # future data, since anything after an earlier occurrence
+        # would already determine whether it was a delimiter.
+        marker_index = data.rfind(marker)
+
+        if marker_index != -1:
+            candidates.add(marker_index)
+
+            # The delimiter may start with the line break before the
+            # marker.
+            if marker_index >= 2 and data[marker_index - 2 : marker_index] == b"\r\n":
+                candidates.add(marker_index - 2)
+            elif marker_index >= 1 and data[marker_index - 1] in b"\r\n":
+                candidates.add(marker_index - 1)
+
+        for index in sorted(candidates):
+            if self._is_partial_delimiter(
+                bytes(data[index:]), marker, require_line_break=require_line_break
+            ):
+                return index
+
+        return len(data)
+
+    @staticmethod
+    def _is_partial_delimiter(
+        data: bytes, marker: bytes, *, require_line_break: bool
+    ) -> bool:
+        """Check whether ``data`` is a prefix of a boundary delimiter:
+        an optional or required line break, the ``--boundary``
+        marker, then either closing ``--`` and padding, or padding,
+        then a line break.
+        """
+        if data.startswith(b"\r\n"):
+            data = data[2:]
+        elif data[:1] in {b"\r", b"\n"}:
+            if data == b"\r":
+                # Could become a ``\r\n`` line break or a ``\r``
+                # line break followed by the marker.
+                return True
+
+            data = data[1:]
+        elif require_line_break:
+            return False
+
+        if len(data) <= len(marker):
+            return marker.startswith(data)
+
+        if not data.startswith(marker):
+            return False
+
+        rest = data[len(marker) :]
+
+        if rest == b"-":
+            # Could become the closing ``--``.
+            return True
+
+        if rest.startswith(b"--"):
+            rest = rest[2:]
+
+        # Transport padding, then a line break which may be split.
+        # ``[^\S\n\r]`` in the delimiter regex is space, tab, form
+        # feed, and vertical tab.
+        rest = rest.lstrip(b" \t\f\v")
+        return rest in {b"", b"\r", b"\n", b"\r\n"}
 
 
 class MultipartEncoder:
